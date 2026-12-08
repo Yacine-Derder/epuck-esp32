@@ -30,6 +30,13 @@ static EventBits_t wifi_bit;
 static QueueHandle_t uart_events;
 static int uart_port, led_gpio, listener=-1, client=-1;
 static bridge_parser_t tcp_parser, uart_parser;
+static uint8_t command_input[256];
+static size_t command_pos, command_size;
+static uint32_t uart_progress, uart_tx_bytes, uart_tx_records, uart_tx_waits, uart_tx_partial;
+static uint32_t uart_queue_high, max_commands_per_read, command_pauses, tcp_waits;
+static uint32_t last_owner_ms, max_owner_gap_ms, last_uart_rx_ms, last_tcp_send_ms;
+static unsigned command_records;
+static bool owner_seen;
 static bridge_queue_t uart_out, tcp_out, telemetry_out, sensor_out;
 static uint32_t sensor_drops, log_records, tcp_bytes_sent, uart_bytes_received, tcp_control_full;
 static unsigned tcp_uwb_streak;
@@ -55,6 +62,22 @@ static int send_flags(void)
 }
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time()/1000); }
 
+static void reset_command_input(void)
+{
+  command_pos=command_size=0;
+  command_records=0;
+  memset(&tcp_parser,0,sizeof(tcp_parser));
+}
+
+static bool enqueue_uart(const char *line)
+{
+  bool empty=uart_out.count==0;
+  if(!bridge_push(&uart_out,line))return false;
+  if(empty)uart_progress=now_ms();
+  if(uart_out.count>uart_queue_high)uart_queue_high=uart_out.count;
+  return true;
+}
+
 static void disconnect_client(const char *reason, int detail)
 {
   char loss[64];
@@ -78,13 +101,15 @@ static void disconnect_client(const char *reason, int detail)
   close(client); client=-1; ready=0;
   sensor_drops+=sensor_out.count;memset(&sensor_out,0,sizeof(sensor_out));tcp_uwb_streak=0;
   telemetry_drops+=telemetry_out.count;memset(&telemetry_out,0,sizeof(telemetry_out));
-  memset(&tcp_out,0,sizeof(tcp_out)); memset(&tcp_parser,0,sizeof(tcp_parser));
+  memset(&tcp_out,0,sizeof(tcp_out)); reset_command_input();
   /* Cancel unsent old movement and delimit any UART line partly written.
    * CLOSE precedes any replacement OPEN; stale RSPs are session filtered.
    */
+  /* A bare LF would execute a cancelled command if only its LF was left. */
+  bool partial_command=uart_out.offset!=0U;
   memset(&uart_out,0,sizeof(uart_out));
-  snprintf(loss,sizeof(loss),"\nCLOSE %s",session);
-  (void)bridge_push(&uart_out,loss);
+  snprintf(loss,sizeof(loss),"%s\nCLOSE %s",partial_command?"\t":"",session);
+  (void)enqueue_uart(loss);
   memset(&uart_parser,0,sizeof(uart_parser));
 }
 static void listener_error(const char *reason,int code)
@@ -130,11 +155,11 @@ static void accept_client(uint32_t now)
   snprintf(session,sizeof(session),"%08" PRIx32 "%08" PRIx32,esp_random(),esp_random());
   sensor_drops+=sensor_out.count;memset(&sensor_out,0,sizeof(sensor_out));tcp_uwb_streak=0;
   telemetry_drops+=telemetry_out.count;memset(&telemetry_out,0,sizeof(telemetry_out));
-  memset(&tcp_out,0,sizeof(tcp_out)); memset(&tcp_parser,0,sizeof(tcp_parser));
+  memset(&tcp_out,0,sizeof(tcp_out)); reset_command_input();
   stm_diagnostic[0]=0;
   ESP_LOGI(BRIDGE_TAG,"accepted session=%s socket=%d uart_q=%u tcp_q=%u",session,client,uart_out.count,tcp_out.count);
   char record[64]; snprintf(record,sizeof(record),"OPEN %s",session);
-  if (!bridge_push(&uart_out,record)) disconnect_client("uart_tx_queue_full",0);
+  if (!enqueue_uart(record)) disconnect_client("uart_tx_queue_full",0);
 }
 /* Bounded FIFO with observation admission priority. Never replace a partly
  * transmitted line; keep original sequence order among retained records. */
@@ -216,8 +241,81 @@ static void tcp_record(const char *line)
     return;
   }
   snprintf(record,sizeof(record),"CMD %s %s",session,line);
-  if (!bridge_push(&uart_out,record)) disconnect_client("uart_tx_queue_full",0);
+  if (!enqueue_uart(record)) disconnect_client("uart_tx_queue_full",0);
 }
+/* Each owner pass has a shared UART FIFO write budget. A zero return is
+ * backpressure, so stop polling the FIFO until the next pass. */
+static void drain_uart(unsigned *writes)
+{
+  while (*writes && uart_out.count) {
+    size_t remaining;
+    const char *front=bridge_front(&uart_out,&remaining);
+    --*writes;
+    int n=uart_tx_chars(uart_port,front,remaining);
+    uint32_t now=now_ms();
+    if(n<0) {
+      disconnect_client("uart_write_error",n);
+      *writes=0;
+      return;
+    }
+    if(n==0) {
+      ++uart_tx_waits;
+      if((uint32_t)(now-uart_progress)>=BRIDGE_UART_STALL_MS)
+        disconnect_client("uart_output_stalled",0);
+      *writes=0;
+      return;
+    }
+    if((size_t)n<remaining){++uart_tx_partial;*writes=0;}
+    else ++uart_tx_records;
+    uart_tx_bytes+=(uint32_t)n;
+    uart_progress=now;
+    bridge_advance(&uart_out,(size_t)n);
+  }
+}
+
+static void read_commands(unsigned *writes)
+{
+  bool staged=command_pos<command_size;
+  uint8_t peek;
+  /* Check for peer loss before forwarding queued commands. With staged
+   * bytes, leave later bytes in TCP until this read is consumed. */
+  int flags=MSG_DONTWAIT | (staged?MSG_PEEK:0);
+  int n=recv(client,staged?&peek:command_input,staged?sizeof(peek):sizeof(command_input),flags);
+  if(n==0) {
+    disconnect_client("tcp_receive_eof",0);
+    return;
+  }
+  if(n<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) {
+    disconnect_client("tcp_receive_error",errno);
+    return;
+  }
+  if(!staged) {
+    if(n<=0)return;
+    command_pos=0;
+    command_size=(size_t)n;
+    command_records=0;
+  }
+  while(client>=0 && command_pos<command_size) {
+    /* Leave unparsed bytes in this read and let TCP hold later data. Never
+     * consume a delimiter unless its command can be admitted. */
+    if(uart_out.count==BRIDGE_SLOTS) {
+      drain_uart(writes);
+      if(client<0)return;
+      if(uart_out.count==BRIDGE_SLOTS){++command_pauses;return;}
+    }
+    size_t limit=tcp_parser.length>=4 && !memcmp(tcp_parser.data,"EKF ",4)?EKF_SERVICE_LINE-2U:63U;
+    int parsed=bridge_parse(&tcp_parser,command_input[command_pos++],limit);
+    if(parsed<0) {
+      disconnect_client(tcp_parser.length>=limit?"tcp_oversized_record":"tcp_malformed_record",(int)tcp_parser.length);
+      return;
+    }
+    if(parsed>0) {
+      if(++command_records>max_commands_per_read)max_commands_per_read=command_records;
+      tcp_record(tcp_parser.data);
+    }
+  }
+}
+
 /* All classes share a sole writer. A partial line always finishes first.
  * Control wins; a waiting sensor gets a slot after at most three UWB lines. */
 static void drain_tcp(uint32_t now)
@@ -229,10 +327,16 @@ static void drain_tcp(uint32_t now)
       telemetry_out.count?&telemetry_out:&sensor_out;
     size_t remaining;const char *front=bridge_front(chosen,&remaining);
     if(!front){last_progress=now;break;}
+    if(chosen==&telemetry_out && (uint32_t)(now-telemetry_at[chosen->tail])>=1000U) {
+      if(chosen->offset) {disconnect_client("telemetry_partial_stalled",0);break;}
+      ++telemetry_drops;
+      bridge_advance(chosen,remaining);
+      continue;
+    }
     if(remaining>BRIDGE_TCP_BATCH_BYTES-total)remaining=BRIDGE_TCP_BATCH_BYTES-total;
     int n=send(client,front,remaining,send_flags());
     if(n>0) {
-      unsigned before=chosen->count;bridge_advance(chosen,(size_t)n);total+=(size_t)n;tcp_bytes_sent+=(uint32_t)n;last_progress=now;
+      unsigned before=chosen->count;bridge_advance(chosen,(size_t)n);total+=(size_t)n;tcp_bytes_sent+=(uint32_t)n;last_progress=last_tcp_send_ms=now;
       if(chosen->count!=before) {
         if(chosen==&sensor_out)tcp_uwb_streak=0;
         else if(chosen==&telemetry_out && tcp_uwb_streak<3U)++tcp_uwb_streak;
@@ -240,7 +344,10 @@ static void drain_tcp(uint32_t now)
     } else {
       if(n==0)disconnect_client("tcp_send_zero",0);
       else if(errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR)disconnect_client("tcp_send_error",errno);
-      else if((uint32_t)(now-last_progress)>=500U)disconnect_client("tcp_output_stalled",errno);
+      else if(errno!=EINTR) {
+        ++tcp_waits;
+        if((uint32_t)(now-last_progress)>=500U)disconnect_client("tcp_output_stalled",errno);
+      }
       break;
     }
   }
@@ -250,6 +357,10 @@ static void transport_task(void *argument)
   (void)argument;
   for (;;) {
     uint32_t now=now_ms();
+    uint32_t gap=now-last_owner_ms;
+    if(owner_seen && gap>max_owner_gap_ms)max_owner_gap_ms=gap;
+    owner_seen=true;
+    last_owner_ms=now;
     unsigned connected=(xEventGroupGetBits(wifi_group)&wifi_bit)!=0;
     int wifi_loss=atomic_exchange(&pending_wifi_loss,-1);
     if (wifi_loss>=0 || !connected) disconnect_client("wifi_lost",wifi_loss>=0?wifi_loss:0);
@@ -272,7 +383,7 @@ static void transport_task(void *argument)
       n=uart_read_bytes(uart_port,bytes,sizeof(bytes),0);
       if(n<0) {disconnect_client("uart_read_error",n);break;}
       if(n==0)break;
-      uart_bytes_received+=(uint32_t)n;
+      uart_bytes_received+=(uint32_t)n;last_uart_rx_ms=now_ms();
       gpio_set_level(led_gpio,1);led_until=now+50U;
       for(int i=0;i<n;i++) {
         int parsed=bridge_parse(&uart_parser,bytes[i],BRIDGE_LINE-2U);
@@ -290,19 +401,9 @@ static void transport_task(void *argument)
       if(n<(int)sizeof(bytes))break;
     }
     if ((int32_t)(now-led_until)>=0) gpio_set_level(led_gpio,0);
-    if (client>=0) {
-      n=recv(client,bytes,sizeof(bytes),MSG_DONTWAIT);
-      if (n==0) disconnect_client("tcp_receive_eof",0);
-      else if (n<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) disconnect_client("tcp_receive_error",errno);
-      else if (n>0) {
-        for (int i=0;i<n && client>=0;++i) {
-          size_t limit=tcp_parser.length>=4 && !memcmp(tcp_parser.data,"EKF ",4)?EKF_SERVICE_LINE-2U:63U;
-          int parsed=bridge_parse(&tcp_parser,bytes[i],limit);
-          if (parsed<0) disconnect_client(tcp_parser.length>=limit?"tcp_oversized_record":"tcp_malformed_record",(int)tcp_parser.length);
-          else if (parsed>0) tcp_record(tcp_parser.data);
-        }
-      }
-    }
+    unsigned uart_writes=BRIDGE_UART_BATCH_WRITES;
+    if (client>=0) read_commands(&uart_writes);
+    drain_uart(&uart_writes);
     /* Optional results cannot consume the reserved control reply queue. */
 #ifdef BRIDGE_HOST_TEST
     app_ekf_worker_step();
@@ -310,26 +411,24 @@ static void transport_task(void *argument)
     char ekf_line[EKF_SERVICE_LINE];uint32_t generation;
     for(unsigned budget=0;budget<2 && app_ekf_receive(&generation,ekf_line);budget++)
       if(client>=0 && ready && generation==ekf_generation)queue_telemetry(ekf_line,0);
-    size_t remaining;
-    const char *front=bridge_front(&uart_out,&remaining);
-    if (front) {
-      n=uart_tx_chars(uart_port,front,remaining); /* TX driver buffering is disabled: nonblocking FIFO write. */
-      if (n>0) bridge_advance(&uart_out,(size_t)n);
-      else if (n<0) disconnect_client("uart_write_error",n);
-    }
-    /* uart_record timestamps at receipt, which can be later than the loop's
-     * initial snapshot. Refresh before unsigned age arithmetic: otherwise a
-     * 1ms tick crossing makes a fresh record appear ~49 days old. */
     now=now_ms();
-    if(telemetry_out.count&&(uint32_t)(now-telemetry_at[telemetry_out.tail])>=1000U) {
-      if(telemetry_out.offset)disconnect_client("telemetry_partial_stalled",0);
-      else {telemetry_drops++;bridge_advance(&telemetry_out,telemetry_out.length[telemetry_out.tail]);}
-    }
     if(client>=0&&ready&&(uint32_t)(now-last_telemetry_stats)>=1000U&&tcp_out.count<BRIDGE_SLOTS-4U) {
       char stats[310];last_telemetry_stats=now;
       snprintf(stats,sizeof(stats),"UWBSTAT version=1 dropped=%" PRIu32 " corrupt=%" PRIu32 " uart_errors=%" PRIu32 " depth=%u high=%" PRIu32 " ekf_dropped=%" PRIu32 " sensor_dropped=%" PRIu32 " rx_bytes=%" PRIu32 " tcp_bytes=%" PRIu32 " control_full=%" PRIu32 " baud=%u",
         telemetry_drops,telemetry_corrupt,telemetry_uart_errors,telemetry_out.count,telemetry_high,app_ekf_dropped(),sensor_drops,uart_bytes_received,tcp_bytes_sent,tcp_control_full,BRIDGE_UART_BAUD);
       queue_telemetry(stats,0);
+      if(telemetry_out.count<BRIDGE_SLOTS-2U) {
+        char link[BRIDGE_LINE];
+        snprintf(link,sizeof(link),"BRIDGE v=1 ms=%" PRIu32 " rx_ms=%" PRIu32
+          " sent_ms=%" PRIu32 " owner_gap_ms=%" PRIu32 " uq=%u uq_high=%" PRIu32
+          " batch=%" PRIu32 " pause=%" PRIu32 " ubytes=%" PRIu32 " urecords=%" PRIu32
+          " uzero=%" PRIu32 " upart=%" PRIu32 " twait=%" PRIu32,
+          now,last_uart_rx_ms,last_tcp_send_ms,max_owner_gap_ms,uart_out.count,uart_queue_high,
+          max_commands_per_read,command_pauses,uart_tx_bytes,uart_tx_records,
+          uart_tx_waits,uart_tx_partial,tcp_waits);
+        queue_telemetry(link,0);
+        max_owner_gap_ms=0;
+      }
     }
     drain_tcp(now_ms());
     if (client>=0 && !ready && (uint32_t)(now-opened_at)>=1000U) disconnect_client("session_handshake_timeout",0);

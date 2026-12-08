@@ -14,6 +14,9 @@ static jmp_buf stop_loop;
 static unsigned mock_connected, mock_fault, mock_writes;
 static uint32_t mock_time;
 static int mock_uart_read, mock_uart_write=1;
+static char mock_uart_output[4096];
+static size_t mock_uart_size;
+static bool capture_uart;
 static const char *mock_input;
 static unsigned mock_read_tick;
 unsigned xEventGroupGetBits(void *group) { (void)group; return mock_connected; }
@@ -26,7 +29,16 @@ int uart_read_bytes(int uart,void *buffer,unsigned length,int ticks) {
  if(mock_input) { unsigned n=(unsigned)strlen(mock_input);if(n>length)n=length;memcpy(buffer,mock_input,n);mock_input+=n;if(!*mock_input)mock_input=NULL;return (int)n; }
  return mock_uart_read;
 }
-int uart_tx_chars(int uart,const char *bytes,unsigned length) { (void)uart;(void)bytes; assert(length); ++mock_writes; return mock_uart_write>0&&(unsigned)mock_uart_write>length?(int)length:mock_uart_write; /* partial FIFO write */ }
+int uart_tx_chars(int uart,const char *bytes,unsigned length) {
+ (void)uart;assert(length);++mock_writes;
+ int n=mock_uart_write>0&&(unsigned)mock_uart_write>length?(int)length:mock_uart_write;
+ if(capture_uart && n>0) {
+  assert(mock_uart_size+(size_t)n<sizeof(mock_uart_output));
+  memcpy(mock_uart_output+mock_uart_size,bytes,(size_t)n);mock_uart_size+=n;
+  mock_uart_output[mock_uart_size]=0;
+ }
+ return n;
+}
 int uart_flush_input(int uart) { (void)uart; return 0; }
 int gpio_set_level(int pin,int level) { (void)pin;(void)level; return 0; }
 uint32_t esp_random(void) { static uint32_t value=1; return value++; }
@@ -260,7 +272,87 @@ static void replay_diagnostics(void) {
  }
  puts("Replay extension: unchanged frame limit, schema forwarding, malformed parts and CRC validation passed");
 }
+static void command_bursts(void) {
+ const char *id="1410000000000000";
+ int peer=attach(id);
+ mock_connected=wifi_bit=1;
+ mock_time=last_telemetry_stats=1000;
+ capture_uart=true;mock_uart_size=0;mock_uart_write=128;
+ char batch[256]="",expected[2048]="";
+ for(unsigned i=0;i<9;i++) {
+  strcat(batch,"MOTOR_STATUS\n");
+  strcat(expected,"CMD 1410000000000000 MOTOR_STATUS\n");
+ }
+ assert(send(peer,batch,strlen(batch),0)==(ssize_t)strlen(batch));
+ owner_once();
+ assert(client>=0 && !strcmp(mock_uart_output,expected));
+ assert(!uart_out.count && max_commands_per_read>=9);
+
+ /* Repeated batches, zero writes, and partial resumption, including STOP and
+  * heartbeat records in the same byte stream. */
+ const char *series="MOTOR_STATUS\nCONTROL_HB\nSTOP\nMOTOR_STATUS\n";
+ const char *wrapped="CMD 1410000000000000 MOTOR_STATUS\nCMD 1410000000000000 CONTROL_HB\n"
+                     "CMD 1410000000000000 STOP\nCMD 1410000000000000 MOTOR_STATUS\n";
+ mock_uart_size=0;mock_uart_write=0;
+ for(unsigned i=0;i<5;i++)assert(send(peer,series,strlen(series),0)==(ssize_t)strlen(series));
+ owner_once();
+ assert(client>=0 && uart_out.count==BRIDGE_SLOTS && command_pos<command_size);
+ mock_uart_write=5;
+ mock_time+=20;owner_once();assert(uart_out.offset==5);
+ mock_uart_write=128;
+ while (mock_uart_size<5*strlen(wrapped)) {
+  mock_time+=10;assert(mock_time<1300);
+  owner_once();assert(client>=0);
+ }
+ assert(mock_uart_size==5*strlen(wrapped));
+ for(unsigned i=0;i<5;i++)assert(!memcmp(mock_uart_output+i*strlen(wrapped),wrapped,strlen(wrapped)));
+
+ /* A prolonged hardware stall still tears down, purges staged input and
+  * sends CLOSE before accepting commands from a replacement owner. */
+ mock_uart_size=0;mock_uart_write=0;
+ for(unsigned i=0;i<5;i++)assert(send(peer,series,strlen(series),0)==(ssize_t)strlen(series));
+ owner_once();assert(command_pos<command_size);
+ mock_time+=BRIDGE_UART_STALL_MS;owner_once();
+ assert(client<0 && command_pos==0 && command_size==0);
+ assert_reason("uart_output_stalled");
+ close(peer);
+ mock_uart_write=128;owner_once();
+ assert(!strcmp(mock_uart_output,"\nCLOSE 1410000000000000\n"));
+ peer=attach("1420000000000000");
+ mock_uart_size=0;
+ assert(send(peer,"MOTOR_STATUS\n",13,0)==13);owner_once();
+ assert(!strcmp(mock_uart_output,"CMD 1420000000000000 MOTOR_STATUS\n"));
+ /* Peer EOF is handled before draining staged commands, even if the
+  * UART becomes writable on the same pass. */
+ mock_uart_write=0;
+ for(unsigned i=0;i<5;i++)assert(send(peer,series,strlen(series),0)==(ssize_t)strlen(series));
+ owner_once();assert(command_pos<command_size);
+ close(peer);mock_uart_write=128;mock_uart_size=0;
+ owner_once();assert(client<0 && command_size==0);
+ assert(!strcmp(mock_uart_output,"\nCLOSE 1420000000000000\n"));
+ capture_uart=false;
+ close(listener);listener=-1;mock_uart_write=1;
+ puts("UART command batch, sustained backpressure, partial recovery and session purge passed");
+}
+
+static void telemetry_expiry_before_send(void) {
+ int peer=attach("1590000000000000");
+ mock_time=50;
+ queue_telemetry("LOG stale",0);
+ uint32_t before=telemetry_drops;
+ mock_time=1050;
+ queue_telemetry("LOG fresh",0);
+ drain_tcp(mock_time);
+ char reply[96]={0};
+ assert(recv(peer,reply,sizeof(reply)-1,MSG_DONTWAIT)>0);
+ assert(!strcmp(reply,"LOG fresh\n") && telemetry_drops==before+1);
+ disconnect_client("test_cleanup",0);close(peer);
+ puts("Expired telemetry is discarded before a writable socket can send it");
+}
+
 int main(void) {
+ command_bursts();
+ telemetry_expiry_before_send();
  replay_diagnostics();
  /* Generic streaming commands and both telemetry versions pass through the
   * actual transport, preserving envelopes and per-session replies. */
@@ -287,7 +379,7 @@ int main(void) {
  assert(uart_out.count==2 && strncmp(uart_out.data[uart_out.tail],"CMD aaaaaaaaaaaaaaaa M 200 200",29)==0);
  bridge_advance(&uart_out,3); disconnect_client("test_cleanup",0);
  assert(client==-1 && uart_out.count==1 && uart_out.offset==0 && tcp_out.count==0);
- assert(strncmp(uart_out.data[uart_out.tail],"\nCLOSE aaaaaaaaaaaaaaaa",23)==0); close(peer);
+ assert(strcmp(uart_out.data[uart_out.tail],"\t\nCLOSE aaaaaaaaaaaaaaaa\n")==0); close(peer);
  peer=attach("bbbbbbbbbbbbbbbb");
  uart_record("RSP aaaaaaaaaaaaaaaa [MOTOR] OK ARM"); assert(!tcp_out.count);
  uart_record("RSP bbbbbbbbbbbbbbbb [MOTOR] OK ARM"); assert(tcp_out.count==1);
@@ -309,7 +401,7 @@ int main(void) {
  for(unsigned i=0;i<=BRIDGE_SLOTS;i++) tcp_record("M 1 1");
  assert(client==-1 && uart_out.count==1 && strncmp(uart_out.data[uart_out.tail],"\nCLOSE ",7)==0); close(peer);
  /* The actual owner loop responds to Wi-Fi loss and does a partial write. */
- peer=attach("eeeeeeeeeeeeeeee"); wifi_bit=1; mock_connected=0;
+ peer=attach("eeeeeeeeeeeeeeee"); wifi_bit=1; mock_connected=0;mock_writes=0;
  if(!setjmp(stop_loop)) transport_task(NULL);
  assert(client==-1 && mock_writes==1 && uart_out.offset==1); close(peer);
  /* UART fault likewise invalidates from the owner, not an ISR/socket race. */
