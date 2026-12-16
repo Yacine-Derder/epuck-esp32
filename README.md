@@ -340,3 +340,20 @@ It defaults OFF and does not use DATA2 commanded/phase counts as measured wheels
 The [consolidated operator campaign](../lps-node-firmware/docs/mul_experiment_campaign.md)
 provides file-only preparation and offline capture/error analysis; hardware remains
 a separately authorized operator activity.
+
+## Private Wi-Fi settings
+
+Copy `main/wifi_credentials.example.h` to the ignored `main/wifi_credentials.local.h`
+and enter the intended network settings locally. Run `idf.py reconfigure build`
+after adding or removing the header. The example contains empty values. Builds
+without valid values keep Wi-Fi off while USB Serial/JTAG and V3 dsPIC startup
+remain available. Legacy and V3 builds use the existing WPA2 station policy and
+reconnect behavior when provisioned. The Wi-Fi driver holds the connection
+configuration in RAM. NVS initialization failure leaves Wi-Fi off for
+operator diagnosis.
+
+Store the local header, any credential-bearing binaries and build outputs
+privately. Earlier repository revisions and previously programmed devices may
+still hold lab credentials. Coordinate credential rotation separately with
+the network operator. Build the tagged commissioning baseline with no local
+header before producing any private, site-specific image.

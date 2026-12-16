@@ -124,12 +124,11 @@ static void motor_task(void *ctx)
             sensor_fence = true;
         }
         if (stop_reply_owner != current) stop_reply_owner = 0;
-        uint32_t stop = atomic_load(&urgent_stop);
+        uint32_t stop = atomic_exchange(&urgent_stop, 0);
         if (stop) {
             xQueueReset(commands);
             v3_motor_stop(&motor, false);
             if (stop == current) stop_reply_owner = stop;
-            atomic_store(&urgent_stop, 0);
         }
         uart_event_t event;
         for (unsigned budget = 0; budget < 8 && xQueueReceive(events, &event, 0); ++budget) {

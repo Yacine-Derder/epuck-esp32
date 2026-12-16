@@ -87,3 +87,6 @@ CMakeUserPresets.json
 # Local caches and Python environments
 .cache/
 *.py[cod]
+
+# Per-developer Wi-Fi provisioning input
+/main/wifi_credentials.local.h

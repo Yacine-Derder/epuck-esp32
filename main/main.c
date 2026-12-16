@@ -20,11 +20,11 @@
 #include "esp_netif.h"
 #include "nvs_flash.h"
 #include "bridge_transport.h"
+#include "wifi_credentials.h"
 #include "bridge_config.h"
 #include "v3_io.h"
 
-#define WIFI_SSID       "disal-robots"
-#define WIFI_PASS       "dis@l1234"
+
 
 #define TCP_PORT        3333
 
@@ -82,7 +82,26 @@ static void wifi_event_handler(void *arg,
 
 static void wifi_init_sta(void)
 {
+    wifi_config_t wifi_config = {
+        .sta = {
+            .scan_method = WIFI_ALL_CHANNEL_SCAN,
+            .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
+            .bssid_set = false,
+            .channel = 0,
+            .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+        },
+    };
+
+    if (!bridge_wifi_credentials(wifi_config.sta.ssid, wifi_config.sta.password)) {
+        ESP_LOGW(TAG, "Wi-Fi disabled: no valid local credentials");
+        return;
+    }
+
     wifi_event_group = xEventGroupCreate();
+    if (!wifi_event_group) {
+        ESP_LOGE(TAG, "Could not allocate Wi-Fi event group");
+        return;
+    }
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -102,25 +121,12 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
 
-    wifi_config_t wifi_config = {
-        .sta = {
-            .scan_method = WIFI_ALL_CHANNEL_SCAN,
-            .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
-            .bssid_set = false,
-            .channel = 0,
-            .threshold.authmode = WIFI_AUTH_WPA2_PSK,
-        },
-    };
-
-    strncpy((char *)wifi_config.sta.ssid, WIFI_SSID, sizeof(wifi_config.sta.ssid));
-    strncpy((char *)wifi_config.sta.password, WIFI_PASS, sizeof(wifi_config.sta.password));
-
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
     ESP_LOGI(TAG, "Connecting to Wi-Fi...");
-    xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdFALSE, portMAX_DELAY);
 }
 
 static void uart_init(void)
@@ -163,15 +169,15 @@ void app_main(void)
     v3_io_start();
 #endif
     esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "NVS initialization failed (%s); Wi-Fi disabled", esp_err_to_name(ret));
+        return;
     }
-    ESP_ERROR_CHECK(ret);
 
     led_init();
     uart_init();
     wifi_init_sta();
 
-    bridge_transport_start(wifi_event_group, WIFI_CONNECTED_BIT, UART_PORT, LED_GPIO, uart_events);
+    if (wifi_event_group)
+        bridge_transport_start(wifi_event_group, WIFI_CONNECTED_BIT, UART_PORT, LED_GPIO, uart_events);
 }
