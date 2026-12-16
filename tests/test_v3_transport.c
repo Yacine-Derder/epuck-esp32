@@ -23,9 +23,10 @@ int uart_read_bytes(int port, void *out, unsigned length, int ticks)
     (void)port; (void)ticks;
     if (!uart_rx) return 0;
     size_t n = strlen(uart_rx);
-    assert(n < length);
+    if (n > length) n = length;
     memcpy(out, uart_rx, n);
-    uart_rx = NULL;
+    uart_rx += n;
+    if (!*uart_rx) uart_rx = NULL;
     return (int)n;
 }
 int uart_tx_chars(int port, const char *data, unsigned n)
@@ -89,8 +90,19 @@ static void expect(int fd, const char *value)
     assert(strstr(output, value));
 }
 
-int main(void)
+static void copy_tcp(int peer)
 {
+    char out[4096];
+    for (;;) {
+        ssize_t n = recv(peer, out, sizeof out, MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        assert(n > 0 && fwrite(out, 1, (size_t)n, stdout) == (size_t)n);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    bool forward = argc == 2 && !strcmp(argv[1], "--forward");
     v3_motor_init(&motor);
     wifi_bit = 1;
     listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -105,6 +117,29 @@ int main(void)
     int one = 1;
     assert(setsockopt(peer, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) == 0);
     run(5);
+    if (forward) {
+        copy_tcp(peer);
+        char record[BRIDGE_LINE], ready_record[48];
+        snprintf(ready_record, sizeof ready_record, "SESSION %s READY\n", stm_session);
+        uart_rx = ready_record;
+        run(6);
+        copy_tcp(peer);
+        unsigned n = 0;
+        while (fgets(record, sizeof record, stdin)) {
+            assert(strchr(record, '\n'));
+            uart_rx = record;
+            run(7 + n++);
+            copy_tcp(peer);
+        }
+        fprintf(stderr, "ESP loopback: inputs=%u bytes=%" PRIu32 " depth_high=%" PRIu32
+                        " drops=%" PRIu32 " errors=%" PRIu32 "\n",
+                n, tcp_bytes_sent, telemetry_high, telemetry_drops, telemetry_corrupt);
+        assert(!telemetry_drops && !telemetry_corrupt);
+        disconnect_client("test_cleanup", 0);
+        close(peer);
+        close(listener);
+        return 0;
+    }
     expect(peer, "READY\n");
     assert(ready && !stm_ready && motor_owner && strcmp(session, stm_session));
     assert(strstr(uart_tx, "OPEN ") && !strcmp(dspic_tx, "STOP\n"));

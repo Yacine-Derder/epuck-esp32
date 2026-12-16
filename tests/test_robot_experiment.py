@@ -29,6 +29,42 @@ class Robot(unittest.TestCase):
             peer.sendall(b'[MOTOR] OK STOP\n');thread.join(2);self.assertTrue(done.is_set())
         finally:stop.set();peer.close();thread.join(2)
 
+    def test_v3_timed_motion_requires_ack_and_finishes_with_stop(self):
+        from tools.robot_experiment import run
+        listener=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        listener.bind(('127.0.0.1',0));listener.listen(1);listener.settimeout(2)
+        output=io.StringIO()
+        def robot():
+            with listener.accept()[0] as client:
+                client.settimeout(2)
+                client.sendall(b'SESSION 0123456789abcdef READY\n')
+                client.sendall(b'V3STAT esp=ready dspic=ready stm=unavailable rf=unknown node=0 rlr=0\n')
+                with client.makefile('rb') as stream:
+                    self.assertEqual(stream.readline(),b'M 10 -20\n')
+                    time.sleep(.10)
+                    client.sendall(b'[MOTOR] OK M left=10 right=-20\n')
+                    while (line:=stream.readline())==b'MOTOR_HB\n':
+                        pass
+                    self.assertEqual(line,b'STOP\n')
+                    client.sendall(b'[MOTOR] OK STOP\n')
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future=pool.submit(robot)
+                run('127.0.0.1',listener.getsockname()[1],.4,['M 10 -20'],output,v3=True)
+                future.result(timeout=2)
+        finally:
+            listener.close()
+        records=list(map(json.loads,output.getvalue().splitlines()))
+        commands=[r for r in records if r['kind']=='motor_command']
+        ack=next(r for r in records if r['raw']=='[MOTOR] OK M left=10 right=-20')
+        self.assertEqual(commands[0]['raw'],'M 10 -20')
+        self.assertEqual(commands[-1]['raw'],'STOP')
+        self.assertTrue(commands[1:-1])
+        self.assertTrue(all(r['raw']=='MOTOR_HB' and r['received_monotonic']>=ack['received_monotonic']
+                            for r in commands[1:-1]))
+
     def test_compact_raw_steps_motor_ack_and_session(self):
         output=io.StringIO();log=CompactLog(output,'test')
         def emit(line):log.accept(dict(kind='bridge',line=line,host_received_utc='2026-11-06T10:00:00Z',host_monotonic_ns=5))

@@ -29,7 +29,7 @@ def summarize(path):
                     delta=(sample.sequence-old)&0xffffffff
                     if 0<delta<2**31:counts['missing_source_sequences']+=delta-1
                     else:counts['step_discontinuities']+=1
-            if line.startswith(('UWB1 ','UWB2 ','UWB3 ')):
+            if line.startswith(('UWB1 ','UWB2 ','UWB3 ','AR2 ')):
                 try:r=decode(line)
                 except ValueError:counts['corrupt_uwb']+=1;continue
                 counts[r['type']]+=1

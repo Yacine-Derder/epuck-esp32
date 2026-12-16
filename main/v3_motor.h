@@ -10,7 +10,7 @@
 typedef enum { V3_DISARMED, V3_ARMING, V3_ARMED, V3_STOPPING } v3_motor_state_t;
 typedef enum { V3_IDLE, V3_ARM, V3_MOVE, V3_HEARTBEAT, V3_STOP, V3_PING } v3_motor_op_t;
 typedef struct {
-    uint32_t owner, sent_owner, fresh_ms, sent_ms, last_ack_ms, stop_retry_ms;
+    uint32_t owner, sent_owner, fresh_ms, sent_ms, last_ack_ms, stop_retry_ms, stop_completed_ms;
     int left, right, sent_left, sent_right;
     v3_motor_state_t state;
     v3_motor_op_t waiting;

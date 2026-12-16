@@ -117,7 +117,7 @@ def validate(command):
     if len(command) > 63:
         raise ValueError("Command too long (maximum 63 characters)")
     words[0] = words[0].upper()
-    if words in [["HELP"], ["MOTOR_STATUS"], ["ARM"], ["STOP"], ["STREAM_STATUS"], ["LINK_STATUS"]]:
+    if words in [["HELP"], ["MOTOR_STATUS"], ["ARM"], ["STOP"], ["STREAM_STATUS"], ["LINK_STATUS"], ["MOTOR_HB"], ["V3STAT"], ["R"]]:
         return words[0]
     if len(words) == 2 and words[0] == "STREAM" and re.fullmatch(r"[+]?[0-9]+", words[1]):
         period = int(words[1])
@@ -128,7 +128,7 @@ def validate(command):
             speeds = [int(word) for word in words[1:]]
             if all(-1000 <= speed <= 1000 for speed in speeds):
                 return f"M {speeds[0]} {speeds[1]}"
-    raise ValueError("HELP, MOTOR_STATUS, ARM, M <left> <right>, STOP, STREAM <0 or 50..10000 ms>, STREAM_STATUS, LINK_STATUS; speeds -1000..1000 commanded steps/s")
+    raise ValueError("HELP, MOTOR_STATUS, ARM, M <left> <right>, STOP, STREAM <0 or 50..10000 ms>, STREAM_STATUS, LINK_STATUS, MOTOR_HB, V3STAT, R; speeds -1000..1000 commanded steps/s")
 
 
 def run_network(sock, commands, stop, done, logs=False, *, handshake_timeout=1.0, ready_event=None,

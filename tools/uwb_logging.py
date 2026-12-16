@@ -102,6 +102,11 @@ class CompactLog:
                     source_time_modulus=65536,producer_counter_width=None,raw=line));return
             if line.startswith('[MOTOR]'):
                 self.write(dict(type='motor_status',t=t,capture=self.capture,connection=self.connection,transport_session=self.transport_session,message=line));return
+            if line.startswith(('ADC1 ', 'V3STAT ')):
+                self.write(dict(type='raw_adc' if line.startswith('ADC1 ') else 'bridge_readiness',
+                                t=t,capture=self.capture,connection=self.connection,
+                                transport_session=self.transport_session,raw=line))
+                return
             if line.startswith('UWBSTAT '):
                 try:
                     fields = dict(part.split('=', 1) for part in line.split()[1:])
@@ -189,7 +194,9 @@ class CompactLog:
             else:
                 keys+=('attempts','completed','aborted','rejected','math_invalid','result_dropped','raw_dropped','late','radio_errors','timeouts',
                        'reset_generation','active','pending','reference_seen','enabled','last_reason','operation','stage')
-            self.write(dict(base,type=event,u_ms=row['uptime_ms'],**{k:row[k] for k in keys}))
+            metadata = ('wire', 'radio', 'remote_radio', 'raw_mode', 'calibrated_valid', 'reason')
+            self.write(dict(base,type=event,u_ms=row['uptime_ms'],**{k:row[k] for k in keys},
+                            **{k:row[k] for k in metadata if k in row}))
         elif event == 'range':
             calibrated = row['calibration'] and row['calibrated_valid']
             mm = row['calibrated_mm'] if calibrated else row['raw_mm'] if row['raw_valid'] else None

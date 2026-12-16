@@ -30,7 +30,7 @@ static char line[192];
 static unsigned length;
 static bool discard, tx_fragment;
 static atomic_bool dspic_ready;
-static uint32_t sensor_owner, sensor_at;
+static uint32_t sensor_owner, sensor_at, stop_reply_owner;
 static bool sensor_read;
 
 static uint32_t clock_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
@@ -74,6 +74,7 @@ static void receive_record(uint32_t now)
         return;
     }
     if (!strcmp(line, "BOOT EPUCK_UART_BRIDGE 1")) {
+        xQueueReset(samples);
         sensor_busy = sensor_fence = stream_confirmed = false;
         stream_pending = true;
     }
@@ -83,7 +84,10 @@ static void receive_record(uint32_t now)
         snprintf(msg, sizeof msg, "[MOTOR] OK M left=%d right=%d", motor.sent_left, motor.sent_right);
         post(motor.sent_owner, msg);
     } else if (ack == V3_ARM) post(motor.sent_owner, "[MOTOR] OK ARM");
-    else if (ack == V3_STOP) post(motor.sent_owner, "[MOTOR] OK STOP");
+    else if (ack == V3_STOP && stop_reply_owner) {
+        post(stop_reply_owner, "[MOTOR] OK STOP");
+        stop_reply_owner = 0;
+    }
     else if (ack == V3_PING) sensor_fence = false;
     else if (sensor_busy && !sensor_read && !strcmp(line, "OK STREAM") &&
              now - sensor_at < V3_MOTOR_ACK_MS) {
@@ -119,9 +123,12 @@ static void motor_task(void *ctx)
             sensor_busy = false;
             sensor_fence = true;
         }
-        if (atomic_load(&urgent_stop)) {
+        if (stop_reply_owner != current) stop_reply_owner = 0;
+        uint32_t stop = atomic_load(&urgent_stop);
+        if (stop) {
             xQueueReset(commands);
             v3_motor_stop(&motor, false);
+            if (stop == current) stop_reply_owner = stop;
             atomic_store(&urgent_stop, 0);
         }
         uart_event_t event;
@@ -238,7 +245,7 @@ bool v3_io_submit(uint32_t generation, const char *text, uint32_t now)
 {
     if (!enabled || !generation || atomic_load(&owner) != generation) return false;
     if (!strcmp(text, "STOP")) {
-        atomic_store(&urgent_stop, 1);
+        atomic_store(&urgent_stop, generation);
         return true;
     }
     if (atomic_load(&urgent_stop)) return false;

@@ -4,6 +4,7 @@
 #include "bridge_config.h"
 #include "mul_telemetry.h"
 #include "tdoa_replay_wire.h"
+#include "ar2_wire.h"
 #include "v3_io.h"
 #ifndef BRIDGE_HOST_TEST
 #include "freertos/task.h"
@@ -48,6 +49,7 @@ static char session[17];
 #if BRIDGE_EPUCK_V3
 static char stm_session[17];
 static bool stm_ready, stm_discard;
+static void v3_status(char *out, size_t cap);
 static uint32_t next_open, next_hb, stm_seen, tcp_first;
 static uint32_t uart_queued[BRIDGE_SLOTS];
 #define STM_SESSION stm_session
@@ -58,7 +60,7 @@ static uint32_t ekf_generation;
 static unsigned ready;
 static uint32_t opened_at, last_progress, led_until;
 static const char *const BRIDGE_TAG="bridge";
-static char stm_diagnostic[224];
+static char stm_diagnostic[280];
 /* Keep the loss pending even if IP returns before the transport task polls. */
 static atomic_int pending_wifi_loss = -1;
 void bridge_transport_wifi_lost(int reason)
@@ -280,6 +282,20 @@ static bool measurement_ready(void)
 static void uart_record(const char *line)
 {
   char expected[64];
+  if (!strncmp(line,"AR2 ",4)) {
+    if (!ar2_wire(line)) {++telemetry_corrupt;return;}
+    if (!measurement_ready()) {++telemetry_drops;return;}
+    queue_telemetry(line,1);
+    return;
+  }
+#if BRIDGE_EPUCK_V3
+  if (!strncmp(line,"ADC1 ",5) || !strncmp(line,"MR1 ",4) ||
+      !strncmp(line,"SL1 ",4) || !strncmp(line,"RANGE ",6)) {
+    if (measurement_ready()) queue_telemetry(line,!strncmp(line,"MR1 ",4));
+    else ++telemetry_drops;
+    return;
+  }
+#endif
   if(strncmp(line,"UWB1 ",5)==0||strncmp(line,"UWB2 ",5)==0||strncmp(line,"UWB3 ",5)==0) {
     int replay=tdoa_replay_wire(line);
     if(replay){
@@ -320,7 +336,7 @@ static void uart_record(const char *line)
 #if BRIDGE_EPUCK_V3
     stm_seen=now_ms();
 #endif
-    snprintf(stm_diagnostic,sizeof(stm_diagnostic),"%.223s",line+22);
+    snprintf(stm_diagnostic,sizeof(stm_diagnostic),"%.279s",line+22);
   } else if (strncmp(line,"SESSION ",8U)==0) {
     snprintf(expected,sizeof(expected),"SESSION %s READY",session);
     if (strcmp(line,expected)!=0) return;
@@ -340,6 +356,26 @@ static void uart_record(const char *line)
    * Drain nonblocking before declaring actual output backpressure. */
   reply_tcp(line);
 }
+#if BRIDGE_EPUCK_V3
+static void v3_status(char *out, size_t cap)
+{
+  const char *rf=strstr(stm_diagnostic," rf=");
+  const char *identity=strstr(stm_diagnostic," node=");
+  unsigned node=0, rlr=0;
+  if (stm_ready && identity) {
+    unsigned parsed_node, parsed_rlr;
+    if (sscanf(identity," node=%u rlr=%u",&parsed_node,&parsed_rlr)==2 &&
+        parsed_node<255 && parsed_rlr<=1) {
+      node=parsed_node;
+      rlr=parsed_rlr;
+    }
+  }
+  snprintf(out,cap,"V3STAT esp=ready dspic=%s stm=%s rf=%s node=%u rlr=%u",
+    v3_io_ready()?"ready":"unavailable",stm_ready?"ready":"unavailable",
+    stm_ready && rf ? (rf[4]=='1'?"on":"off") : "unknown",node,rlr);
+}
+#endif
+
 static void tcp_record(const char *line)
 {
   char record[128];
@@ -353,10 +389,7 @@ static void tcp_record(const char *line)
   }
 #if BRIDGE_EPUCK_V3
   if (!strcmp(line,"V3STAT")) {
-    const char *rf=strstr(stm_diagnostic," rf=");
-    snprintf(record,sizeof record,"V3STAT esp=ready dspic=%s stm=%s rf=%s",
-      v3_io_ready()?"ready":"unavailable",stm_ready?"ready":"unavailable",
-      stm_ready && rf ? (rf[4]=='1'?"on":"off") : "unknown");
+    v3_status(record,sizeof record);
     reply_tcp(record);
     return;
   }
@@ -602,6 +635,10 @@ static void transport_task(void *argument)
       snprintf(stats,sizeof(stats),"UWBSTAT version=1 dropped=%" PRIu32 " corrupt=%" PRIu32 " uart_errors=%" PRIu32 " depth=%u high=%" PRIu32 " ekf_dropped=%" PRIu32 " sensor_dropped=%" PRIu32 " rx_bytes=%" PRIu32 " tcp_bytes=%" PRIu32 " control_full=%" PRIu32 " baud=%u",
         telemetry_drops,telemetry_corrupt,telemetry_uart_errors,telemetry_out.count,telemetry_high,app_ekf_dropped(),sensor_drops,uart_bytes_received,tcp_bytes_sent,tcp_control_full,BRIDGE_UART_BAUD);
       queue_telemetry(stats,0);
+#if BRIDGE_EPUCK_V3
+      v3_status(stats,sizeof stats);
+      queue_telemetry(stats,0);
+#endif
       if(telemetry_out.count<BRIDGE_SLOTS-2U) {
         char link[BRIDGE_LINE];
         snprintf(link,sizeof(link),"BRIDGE v=1 ms=%" PRIu32 " rx_ms=%" PRIu32

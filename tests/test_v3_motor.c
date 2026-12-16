@@ -55,6 +55,7 @@ int main(void)
     v3_motor_tick(&motor, 511, send, &uart);
     expect(&motor, &uart, 536, "STOP\n");
     assert(v3_motor_reply(&motor, "OK STOP", 537) == V3_STOP);
+    assert(!v3_motor_command(&motor, 1, "M 1 1", 535, 538));
     assert(v3_motor_command(&motor, 1, "M 1 1", 538, 538));
     expect(&motor, &uart, 538, "ARM\n");
     assert(v3_motor_command(&motor, 1, "STOP", 539, 539));

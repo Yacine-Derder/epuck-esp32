@@ -51,7 +51,9 @@ bool v3_motor_command(v3_motor_t *m, uint32_t owner, const char *line, uint32_t 
         v3_motor_stop(m, false);
         return true;
     }
-    if (!m->ready || m->state == V3_STOPPING) return false;
+    bool predates_stop = now - m->stop_completed_ms < V3_MOTOR_FRESH_MS &&
+                         now - arrival > now - m->stop_completed_ms;
+    if (!m->ready || m->state == V3_STOPPING || predates_stop) return false;
     if (!strcmp(line, "MOTOR_HB")) {
         if (m->state != V3_ARMED || !m->have_motion) return false;
         m->fresh_ms = arrival;
@@ -140,6 +142,7 @@ v3_motor_op_t v3_motor_reply(v3_motor_t *m, const char *line, uint32_t now)
     if (op == V3_STOP) {
         m->state = V3_DISARMED;
         m->ready = true;
+        m->stop_completed_ms = now;
         ++m->stopped;
     } else if (op == V3_ARM) m->state = V3_ARMED;
     else if (op == V3_MOVE) m->have_motion = true;
