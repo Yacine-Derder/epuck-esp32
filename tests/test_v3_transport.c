@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <setjmp.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <string.h>
 #include "../main/bridge_transport.c"
 #include "v3_motor.h"
@@ -175,6 +176,22 @@ int main(int argc, char **argv)
     run(10);
     expect(peer, uwb);
     assert(motor.have_motion && motor.fresh_ms == 10);
+    uart_rx = "SN1 v=1 node=142 kind=tdof a=132 b=134 cycle=4 session=0000000000000001 plan=12345678 "
+              "seq=6 dtu=-24 mm=-113 stamp=0000004444 age_ms=5 queue_ms=0 cal=1 static=1 ppb=90 cond_ppb=0\n"
+              "XR1 v=1 node=142 kind=4 a=132 b=142 op=1 cycle=4 plan=12345678 "
+              "stamp=0000004444 age_ms=10 reply_us=2500 dtu=504 mm=2365 valid=1 cal=1\n";
+    run(10);
+    char research[512] = {0};
+    size_t received=0;
+    while (!strstr(research,"XR1 v=1 node=142") || !strstr(research,"SN1 v=1 node=142 kind=tdof")) {
+        struct pollfd ready_fd={.fd=peer,.events=POLLIN};
+        assert(received+1<sizeof research && poll(&ready_fd,1,250)==1);
+        ssize_t bytes=recv(peer,research+received,sizeof research-1-received,MSG_DONTWAIT);
+        assert(bytes>0);
+        received+=(size_t)bytes;
+        research[received]=0;
+    }
+    assert(motor.have_motion && stm_ready);
     cmd(peer, "rf off\n");
     run(11);
     assert(strstr(uart_tx, "rf off\n"));
