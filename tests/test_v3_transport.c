@@ -142,6 +142,9 @@ int main(int argc, char **argv)
     }
     expect(peer, "READY\n");
     assert(ready && !stm_ready && motor_owner && strcmp(session, stm_session));
+    cmd(peer, "LINK_STATUS\n");
+    run(6);
+    expect(peer, "V3STAT esp=ready dspic=unavailable stm=unavailable rf=unknown");
     assert(strstr(uart_tx, "OPEN ") && !strcmp(dspic_tx, "STOP\n"));
     assert(v3_motor_reply(&motor, "OK STOP", 6) == V3_STOP);
     cmd(peer, "M 42 -42\n");

@@ -388,7 +388,11 @@ static void tcp_record(const char *line)
     return;
   }
 #if BRIDGE_EPUCK_V3
-  if (!strcmp(line,"V3STAT")) {
+  if (!strcmp(line,"HELP")) {
+    reply_tcp("M <left> <right> | ARM | STOP | MOTOR_HB | MOTOR_STATUS | STREAM <ms> | STREAM_STATUS | R | V3STAT");
+    return;
+  }
+  if (!strcmp(line,"V3STAT") || !strcmp(line,"LINK_STATUS")) {
     v3_status(record,sizeof record);
     reply_tcp(record);
     return;
