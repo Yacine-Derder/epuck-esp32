@@ -163,6 +163,18 @@ int main(int argc, char **argv)
     uart_rx = record;
     run(10);
     assert(stm_ready && strstr(uart_tx, "CONTROL_HB"));
+    mulTelemetry_t measurement = {
+        .type = mulTlmRange, .radio = 2, .role = 2, .mode = 5, .epoch = 1,
+        .node = 142, .peer = 132, .rawMm = 1800, .flags = mulTlmRawValid
+    };
+    char uwb[MUL_TLM_LINE + 1];
+    assert(mulTelemetryEncode(uwb, sizeof uwb, &measurement));
+    strcat(uwb, "\n");
+    uart_rx = uwb;
+    cmd(peer, "MOTOR_HB\n");
+    run(10);
+    expect(peer, uwb);
+    assert(motor.have_motion && motor.fresh_ms == 10);
     cmd(peer, "rf off\n");
     run(11);
     assert(strstr(uart_tx, "rf off\n"));
