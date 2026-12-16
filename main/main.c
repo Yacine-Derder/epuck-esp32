@@ -21,6 +21,7 @@
 #include "nvs_flash.h"
 #include "bridge_transport.h"
 #include "bridge_config.h"
+#include "v3_io.h"
 
 #define WIFI_SSID       "disal-robots"
 #define WIFI_PASS       "dis@l1234"
@@ -158,6 +159,9 @@ static void led_init(void)
 
 void app_main(void)
 {
+#if BRIDGE_EPUCK_V3
+    v3_io_start();
+#endif
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());

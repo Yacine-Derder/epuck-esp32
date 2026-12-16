@@ -19,6 +19,10 @@ channels and tries matching APs in strongest-signal order. See the
 [AP selection and RLR 141 test procedure](docs/wifi_latency.md#access-point-selection)
 for the BSSID, channel and RSSI logs, the limits of this policy, and rollback.
 
+## E-puck V3
+
+The default image targets legacy boards. See [E-puck V3](docs/epuck-v3.md) for the split H743/dsPIC build, independent readiness and motor authorization rules.
+
 ## Interactive Wi-Fi terminal
 
 Install the optional terminal dependency in a local virtual environment:
