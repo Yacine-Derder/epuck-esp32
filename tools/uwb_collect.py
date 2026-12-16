@@ -32,6 +32,11 @@ try:
 except ModuleNotFoundError:
     from tools.uwb_replay import fragment as decode_replay
 
+try:
+    from uwb_snm import decode_research
+except ModuleNotFoundError:
+    from tools.uwb_snm import decode_research
+
 NAMES={15:'tdoa_replay_fragment',1:'summary',2:'range',3:'event',4:'observation',5:'peer',6:'hybrid_rx',7:'tdoa',8:'tdoa_vector',9:'multi_rx',10:'clock',11:'tdoa_vector',12:'multi_rx',13:'ar_range',14:'ar_quality'}
 
 def decode(line):
