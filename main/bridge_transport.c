@@ -289,6 +289,15 @@ static void uart_record(const char *line)
     return;
   }
 #if BRIDGE_EPUCK_V3
+  if (!strncmp(line,"SN2 ",4)) {
+    if (strlen(line)!=284 || strspn(line+4,"0123456789ABCDEFabcdef")!=280) {
+      ++telemetry_corrupt;
+      return;
+    }
+    if (measurement_ready()) queue_telemetry(line,0);
+    else ++telemetry_drops;
+    return;
+  }
   if (!strncmp(line,"SN1 v=1 ",8) || !strncmp(line,"XR1 v=1 ",8)) {
     if (measurement_ready()) queue_telemetry(line,0);
     else ++telemetry_drops;
