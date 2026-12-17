@@ -6,6 +6,8 @@
 #include "tdoa_replay_wire.h"
 #include "ar2_wire.h"
 #include "v3_io.h"
+#include "v3_gas.h"
+#include "stage7_wire.h"
 #ifndef BRIDGE_HOST_TEST
 #include "freertos/task.h"
 #include "driver/uart.h"
@@ -67,6 +69,7 @@ void bridge_transport_wifi_lost(int reason)
 {
 #if BRIDGE_EPUCK_V3
   v3_io_owner(0);
+  v3_gas_stop();
 #endif
   atomic_store(&pending_wifi_loss,reason);
 }
@@ -145,6 +148,7 @@ static void disconnect_client(const char *reason, int detail)
   app_ekf_reset(ekf_generation);
 #if BRIDGE_EPUCK_V3
   v3_io_owner(0);
+  v3_gas_stop();
 #endif
   uint32_t now=now_ms();
   ESP_LOGW(BRIDGE_TAG,
@@ -289,6 +293,13 @@ static void uart_record(const char *line)
     return;
   }
 #if BRIDGE_EPUCK_V3
+  int stage7 = stage7_wire(line);
+  if (stage7) {
+    if (stage7 < 0) ++telemetry_corrupt;
+    else if (measurement_ready()) queue_telemetry(line,0);
+    else ++telemetry_drops;
+    return;
+  }
   if (!strncmp(line,"SN2 ",4)) {
     if (strlen(line)!=284 || strspn(line+4,"0123456789ABCDEFabcdef")!=280) {
       ++telemetry_corrupt;
@@ -392,7 +403,7 @@ static void v3_status(char *out, size_t cap)
 
 static void tcp_record(const char *line)
 {
-  char record[128];
+  char record[BRIDGE_LINE];
   if (!ready) {
     if (!bridge_push(&tcp_out,"ERR STM32 session not ready; retry after SESSION READY")) disconnect_client("tcp_tx_queue_full",0);
     return;
@@ -402,6 +413,7 @@ static void tcp_record(const char *line)
     return;
   }
 #if BRIDGE_EPUCK_V3
+  if (v3_gas_command(line,record,sizeof record)) { reply_tcp(record); return; }
   if (!strcmp(line,"HELP")) {
     reply_tcp("M <left> <right> | ARM | STOP | MOTOR_HB | MOTOR_STATUS | STREAM <ms> | STREAM_STATUS | R | V3STAT");
     return;
@@ -426,7 +438,8 @@ static void tcp_record(const char *line)
     return;
   }
 #endif
-  snprintf(record,sizeof(record),"CMD %s %s",STM_SESSION,line);
+  int length=snprintf(record,sizeof(record),"CMD %s %s",STM_SESSION,line);
+  if (length<0 || (size_t)length>=sizeof record) { reply_tcp("ERR STM32 command length"); return; }
   if (!enqueue_uart(record)) {
 #if BRIDGE_EPUCK_V3
     stm_reset(now_ms());
@@ -521,6 +534,9 @@ static void read_commands(unsigned *writes)
     }
 #endif
     size_t limit=tcp_parser.length>=4 && !memcmp(tcp_parser.data,"EKF ",4)?EKF_SERVICE_LINE-2U:63U;
+#if BRIDGE_EPUCK_V3
+    if(tcp_parser.length>=9 && !memcmp(tcp_parser.data,"loc pose ",9))limit=169U;
+#endif
     int parsed=bridge_parse(&tcp_parser,command_input[command_pos++],limit);
     if(parsed<0) {
       disconnect_client(tcp_parser.length>=limit?"tcp_oversized_record":"tcp_malformed_record",(int)tcp_parser.length);
@@ -637,6 +653,8 @@ static void transport_task(void *argument)
           v3_io_reply(ekf_generation,motor_line,sizeof motor_line);++budget) reply_tcp(motor_line);
       if(client>=0 && sensor_out.count<2 && v3_io_sample(motor_line,sizeof motor_line,now_ms()))
         if(!bridge_push(&sensor_out,motor_line))++sensor_drops;
+      if(client>=0 && telemetry_out.count<BRIDGE_SLOTS-2U && v3_gas_sample(motor_line,sizeof motor_line))
+        queue_telemetry(motor_line,0);
     }
 #endif
     drain_uart(&uart_writes);

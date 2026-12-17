@@ -1,6 +1,6 @@
 idf_component_register(
     SRCS "main.c" "bridge_transport.c" "bridge_protocol.c" "ekf_service.c" "app_ekf.c"
-         "v3_io.c" "v3_motor.c" "v3_sensor.c"
+         "v3_io.c" "v3_motor.c" "v3_sensor.c" "v3_gas.c"
          "../ThirdParty/mul_core/mul_telemetry.c"
          "../ThirdParty/mul_core/mul_ekf.c" "../ThirdParty/mul_core/mul_ekf_stream.c"
          "../ThirdParty/mul_core/mul_pose.c" "../ThirdParty/mul_core/mul_schedule.c"
@@ -34,4 +34,12 @@ if(BRIDGE_EPUCK_V3)
     endif()
     target_compile_definitions(${COMPONENT_LIB} PRIVATE BRIDGE_EPUCK_V3=1
         BRIDGE_DSPIC_TX=${BRIDGE_DSPIC_TX} BRIDGE_DSPIC_RX=${BRIDGE_DSPIC_RX})
+endif()
+
+set(BRIDGE_MOX_GPIO "-1" CACHE STRING "Verified ESP32-S3 V3 MOX ADC GPIO; defaults to disabled")
+if(NOT BRIDGE_MOX_GPIO STREQUAL "-1")
+    if(NOT BRIDGE_EPUCK_V3 OR NOT BRIDGE_MOX_GPIO STREQUAL "4")
+        message(FATAL_ERROR "Only verified E-puck V3 GPIO4 or the disabled MOX setting is supported")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE BRIDGE_MOX_GPIO=${BRIDGE_MOX_GPIO})
 endif()
